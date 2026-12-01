@@ -40,12 +40,41 @@ import subprocess
 import sys
 import json
 import ast
+import hashlib
+
+
+def _stable_hash_bytes(data):
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    return hashlib.sha256(data).hexdigest()[:16]
+
+
+def get_staff_context(staff_df):
+    try:
+        return _stable_hash_bytes(staff_df.to_csv(index=False).encode("utf-8"))
+    except Exception:
+        return "unknown"
+
+
+def get_schedule_context(schedule_df):
+    try:
+        return _stable_hash_bytes(schedule_df.to_csv(index=False).encode("utf-8"))
+    except Exception:
+        return "unknown"
+
+
+def get_attendance_context(staff_df, schedule_df):
+    return f"{get_staff_context(staff_df)}-{get_schedule_context(schedule_df)}"
 
 
 def save_attendance_state(att_map):
     try:
-        with open("attendance_state.json", "w", encoding="utf-8") as f:
+        temp_path = "attendance_state.json.tmp"
+        with open(temp_path, "w", encoding="utf-8") as f:
             json.dump(att_map, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp_path, "attendance_state.json")
     except Exception:
         st.warning("Unable to persist attendance state to disk; attendance may be lost on refresh.")
 
@@ -365,7 +394,7 @@ st.set_page_config(page_title="Exam Supervision Allotment", layout="wide")
 st.title("Supervision Allotment and Duty Orders")
 
 st.sidebar.header("Staff / Upload")
-uploaded = st.sidebar.file_uploader("Upload staff CSV (must contain Name and Mail Id)", type=["csv"] )
+uploaded = st.sidebar.file_uploader("Upload staff CSV (must contain Name and Mail Id)", type=["csv"], key="staff_csv_upload")
 
 # Persist uploaded staff CSV so it survives refreshes on the server
 PERSISTED_STAFF = os.path.join(os.getcwd(), "staff_uploaded.csv")
@@ -389,27 +418,67 @@ if uploaded is not None:
 
     try:
         staff_df = pd.read_csv(io.BytesIO(b), header=0)
+        staff_fingerprint = _stable_hash_bytes(b)
+        previous_fingerprint = st.session_state.get("staff_csv_fingerprint")
+        if previous_fingerprint and previous_fingerprint != staff_fingerprint:
+            for key in ("attendance", "attendance_context", "absentee_map", "schedule_df", "schedule_meta", "schedule_loaded_from", "schedule_loaded_timestamp"):
+                st.session_state.pop(key, None)
+            for path in ("attendance_state.json", "attendance_context.json", "attendance_detailed.csv", "schedule_state.json", "schedule_state.pkl", "schedule_meta.json", "schedule_state.csv"):
+                if os.path.exists(path):
+                    os.remove(path)
+        st.session_state["staff_csv_fingerprint"] = staff_fingerprint
+        st.session_state["staff_csv_name"] = getattr(uploaded, "name", "staff_uploaded.csv")
+        st.session_state["staff_csv_bytes"] = b
     except Exception:
         try:
             staff_df = pd.read_csv(uploaded, header=0)
         except Exception:
             staff_df = pd.DataFrame(columns=["Sr. No.", "Name of Supervisor", "Mail Id"])
 else:
-    # If there is a previously uploaded staff file on disk, prefer it
-    if os.path.exists(PERSISTED_STAFF):
+    # Prefer bytes saved in this session; this survives Streamlit refreshes even
+    # when the upload widget is reset.
+    session_bytes = st.session_state.get("staff_csv_bytes")
+    if session_bytes:
         try:
-            staff_df = pd.read_csv(PERSISTED_STAFF, header=0)
+            staff_df = pd.read_csv(io.BytesIO(session_bytes), header=0)
+            staff_fingerprint = _stable_hash_bytes(session_bytes)
+            st.session_state["staff_csv_fingerprint"] = staff_fingerprint
         except Exception:
             staff_df = pd.DataFrame(columns=["Sr. No.", "Name of Supervisor", "Mail Id"])
+            staff_fingerprint = None
+    elif os.path.exists(PERSISTED_STAFF):
+        try:
+            staff_df = pd.read_csv(PERSISTED_STAFF, header=0)
+            with open(PERSISTED_STAFF, "rb") as f:
+                persisted_bytes = f.read()
+            staff_fingerprint = _stable_hash_bytes(persisted_bytes)
+            st.session_state["staff_csv_fingerprint"] = staff_fingerprint
+            st.session_state["staff_csv_name"] = "staff_uploaded.csv"
+            st.session_state["staff_csv_bytes"] = persisted_bytes
+        except Exception:
+            staff_df = pd.DataFrame(columns=["Sr. No.", "Name of Supervisor", "Mail Id"])
+            staff_fingerprint = None
     else:
         default_path = os.path.join(os.getcwd(), "Staff List Uniform list (1).csv")
         try:
             staff_df = pd.read_csv(default_path, header=0)
+            staff_fingerprint = None
         except Exception:
             staff_df = pd.DataFrame(columns=["Sr. No.", "Name of Supervisor", "Mail Id"])
+            staff_fingerprint = None
 
 st.sidebar.write(f"Loaded {len(staff_df)} supervisors")
 st.sidebar.info("Uploaded staff CSV is persisted to the app storage as 'staff_uploaded.csv' and attendance is auto-saved to 'attendance_state.json' so refresh won't lose data.")
+if st.session_state.get("staff_csv_name"):
+    st.sidebar.caption(f"Persisted staff file: {st.session_state['staff_csv_name']}")
+    if st.session_state.get("staff_csv_bytes"):
+        st.sidebar.download_button(
+            "Download persisted staff CSV",
+            data=st.session_state["staff_csv_bytes"],
+            file_name=st.session_state["staff_csv_name"],
+            mime="text/csv",
+            key="download_persisted_staff",
+        )
 if st.sidebar.button("Clear persisted schedule"):
     try:
         if os.path.exists('schedule_state.json'):
@@ -421,6 +490,35 @@ if st.sidebar.button("Clear persisted schedule"):
         st.sidebar.success('Persisted schedule cleared. You may need to re-generate the schedule.')
     except Exception:
         st.sidebar.error('Unable to remove persisted schedule file.')
+
+if st.sidebar.button("Clear all persisted staff, schedule & attendance"):
+    for path in (
+        "staff_uploaded.csv",
+        "schedule_state.json",
+        "schedule_state.pkl",
+        "schedule_meta.json",
+        "schedule_state.csv",
+        "attendance_state.json",
+        "attendance_context.json",
+        "attendance_detailed.csv",
+    ):
+        if os.path.exists(path):
+            os.remove(path)
+    for key in (
+        "staff_csv_bytes",
+        "staff_csv_name",
+        "staff_csv_fingerprint",
+        "schedule_df",
+        "schedule_meta",
+        "schedule_loaded_from",
+        "schedule_loaded_timestamp",
+        "attendance",
+        "attendance_context",
+        "absentee_map",
+    ):
+        st.session_state.pop(key, None)
+    st.sidebar.success("Cleared persisted staff, schedule and attendance data.")
+    st.rerun()
 
 # Restore schedule from a local CSV backup if needed
 with st.sidebar.expander("Restore schedule from file"):
@@ -1090,16 +1188,33 @@ if "schedule_df" in st.session_state:
         st.error("Current schedule is malformed or missing required columns (date/session/assigned). Please restore a valid schedule or regenerate it.")
         st.stop()
     dates = sorted(schedule_df["date"].unique())
+    attendance_context = get_attendance_context(staff_df, schedule_df)
     st.write("Mark attendance date-wise and session-wise. Selected = present; unselected = absent.")
-    # Load persisted attendance state if present
-    if "attendance" not in st.session_state:
-        st.session_state["attendance"] = {}
-        if os.path.exists("attendance_state.json"):
+    # Attendance belongs to a specific staff CSV and generated schedule. Never
+    # restore marks that were created under an older or mismatched context.
+    context_matches = False
+    if os.path.exists("attendance_context.json"):
+        try:
+            with open("attendance_context.json", "r", encoding="utf-8") as f:
+                context_matches = json.load(f).get("context") == attendance_context
+        except Exception:
+            context_matches = False
+
+    if "attendance" not in st.session_state or st.session_state.get("attendance_context") != attendance_context:
+        if context_matches:
             try:
                 with open("attendance_state.json", "r", encoding="utf-8") as f:
                     st.session_state["attendance"] = json.load(f)
             except Exception:
-                st.warning("Unable to load persisted attendance state; starting fresh.")
+                st.session_state["attendance"] = {}
+        else:
+            st.session_state["attendance"] = {}
+    st.session_state["attendance_context"] = attendance_context
+    try:
+        with open("attendance_context.json", "w", encoding="utf-8") as f:
+            json.dump({"context": attendance_context}, f)
+    except Exception:
+        pass
 
     for d in dates:
         st.subheader(d.strftime("%Y-%m-%d"))
@@ -1114,7 +1229,7 @@ if "schedule_df" in st.session_state:
             present_m = []
             # show checkbox per assigned supervisor
             for idx, name in enumerate(sorted(morning_assigned)):
-                safe_key = f"att_{d.strftime('%Y%m%d')}_m_{idx}_{name.replace(' ', '_')}"
+                safe_key = f"att_{attendance_context}_{d.strftime('%Y%m%d')}_m_{idx}_{name.replace(' ', '_')}"
                 prev = False
                 prev_info = st.session_state.get("attendance", {}).get(d.strftime("%Y-%m-%d"), {})
                 if prev_info:
@@ -1126,7 +1241,7 @@ if "schedule_df" in st.session_state:
             st.markdown("**Evening (02.00 p.m. to 05.00 p.m.)**")
             present_e = []
             for idx, name in enumerate(sorted(evening_assigned)):
-                safe_key = f"att_{d.strftime('%Y%m%d')}_e_{idx}_{name.replace(' ', '_')}"
+                safe_key = f"att_{attendance_context}_{d.strftime('%Y%m%d')}_e_{idx}_{name.replace(' ', '_')}"
                 prev = False
                 prev_info = st.session_state.get("attendance", {}).get(d.strftime("%Y-%m-%d"), {})
                 if prev_info:
